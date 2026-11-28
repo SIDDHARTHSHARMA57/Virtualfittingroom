@@ -1,7 +1,9 @@
 """
 Calibrate the webcam (intrinsics + lens distortion) with a printed checkerboard.
 
-  python scripts/calibrate_camera.py --device 0 --width 640 --height 480 --cols 9 --rows 6 --square 0.025
+  python scripts/calibrate_camera.py --list
+  python scripts/calibrate_camera.py --camera win_hp_hd_camera --width 640 --height 480 --cols 9 --rows 6 --square 0.025
+(phones too: each camera gets its own config/cameras/<key>.json)
 
 --cols/--rows = INNER corners (a 10x7-square board has 9x6 inner corners); --square = square size in m.
 Close the dashboard first (it holds the camera). Hold the board at different distances / angles /
@@ -28,13 +30,32 @@ def main():
     ap.add_argument("--cols", type=int, default=9)
     ap.add_argument("--rows", type=int, default=6)
     ap.add_argument("--square", type=float, default=0.025)
+    ap.add_argument("--camera", default="", help="camera key from the dashboard list (e.g. win_hp_hd_camera, "
+                                                  "wifi_192_168_1_23_4747): saves to config/cameras/<key>.json")
+    ap.add_argument("--list", action="store_true", help="list camera keys and exit")
     a = ap.parse_args()
 
-    cap = cv2.VideoCapture(a.device, cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, a.width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, a.height)
-    if not cap.isOpened():
-        raise SystemExit(f"Cannot open camera {a.device} (is the dashboard still running?)")
+    import sys
+    sys.path.insert(0, ROOT)
+    from src.camera import camera_manager as cm
+    from src.camera.sources import open_reader, orient
+    cams = cm.discover_all()
+    if a.list:
+        for c in cams:
+            print(f"{c.key:40s} [{c.connection}] {c.label}")
+        return
+    spec = next((c for c in cams if c.key == a.camera), None) if a.camera else None
+    if a.camera and spec is None:
+        raise SystemExit(f"Unknown camera key '{a.camera}'. Use --list.")
+    if spec is None:
+        spec = cams[0] if cams else None
+    if spec is None:
+        raise SystemExit("No camera found")
+    spec.width, spec.height = a.width, a.height
+    cap = open_reader(spec)
+    if cap is None:
+        raise SystemExit(f"Cannot open '{spec.label}' (is the dashboard still running?)")
+    print(f"Calibrating '{spec.label}' ({spec.key})")
 
     pattern = (a.cols, a.rows)
     obj = np.zeros((a.cols * a.rows, 3), np.float32)
@@ -46,6 +67,7 @@ def main():
         ok, frame = cap.read()
         if not ok:
             continue
+        frame = orient(frame, spec)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         size = gray.shape[::-1]
         found, corners = cv2.findChessboardCorners(gray, pattern, cv2.CALIB_CB_FAST_CHECK)
@@ -73,11 +95,14 @@ def main():
            "cx": float(K[0, 2]), "cy": float(K[1, 2]), "dist": dist.ravel().tolist(),
            "rms_px": float(rms), "views": len(obj_pts),
            "hfov_deg": float(np.degrees(2 * np.arctan(size[0] / (2 * K[0, 0]))))}
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    with open(OUT, "w", encoding="utf-8") as f:
-        json.dump(res, f, indent=2)
+    cm.save_profile(spec.key, **res)            # this camera's own calibration
+    out = cm.profile_path(spec.key)
+    if not spec.is_phone and spec.kind == "local":  # keep the legacy file in sync for the built-in webcam
+        os.makedirs(os.path.dirname(OUT), exist_ok=True)
+        with open(OUT, "w", encoding="utf-8") as f:
+            json.dump(res, f, indent=2)
     print(json.dumps(res, indent=2))
-    print(f"Saved {OUT}  (rms {rms:.2f} px; < 0.5 px is good, > 1 px: recapture)")
+    print(f"Saved {out}  (rms {rms:.2f} px; < 0.5 px is good, > 1 px: recapture)")
 
 
 if __name__ == "__main__":

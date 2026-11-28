@@ -20,6 +20,9 @@ from src.camera.protocol import serialize_packet
 from src.camera.monitor import PerformanceMonitor
 from src.camera.frame_share import FrameWriter
 from src.camera.person_tracker import PersonDetector, PersonSelector, mask_person, LOCKED, IDLE
+from src.camera.sources import CameraSpec
+from src.camera.camera_manager import load_profile
+from src.camera.performance import Governor
 
 logger = logging.getLogger(__name__)
 
@@ -28,22 +31,35 @@ INTRINSICS_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(o
 DEFAULT_HFOV_DEG = 60.0  # typical webcam; replace by running scripts/calibrate_camera.py
 
 
-def load_intrinsics(width: int, height: int, mirrored: bool = True, path: str = INTRINSICS_PATH) -> Dict[str, float]:
+def load_intrinsics(width: int, height: int, mirrored: bool = True, path: str = INTRINSICS_PATH,
+                    camera_key: Optional[str] = None, allow_legacy: bool = True) -> Dict[str, float]:
     """Pinhole intrinsics for the image MediaPipe sees, scaled to the capture resolution.
-    Uses config/camera_intrinsics.json (from scripts/calibrate_camera.py) if present, else a
-    DEFAULT_HFOV_DEG guess. mirrored=True flips cx because tracking runs on the flipped frame."""
+    Each camera has its own profile (config/cameras/<camera_key>.json, written by
+    scripts/calibrate_camera.py --camera KEY): two cameras never share a calibration. The old global
+    config/camera_intrinsics.json is only used for the built-in webcam (allow_legacy). Uncalibrated:
+    the profile's "hfov_deg" or DEFAULT_HFOV_DEG. mirrored=True flips cx (tracking runs on the
+    flipped frame)."""
     import json
-    K = None
-    if os.path.isfile(path):
+    K, c = None, None
+    if camera_key:
+        prof = load_profile(camera_key)
+        if "fx" in prof:
+            c = prof
+    if c is None and allow_legacy and os.path.isfile(path):
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8-sig") as f:
                 c = json.load(f)
+        except (OSError, ValueError) as exc:
+            logger.warning(f"Ignoring bad {path}: {exc}")
+    if c is not None:
+        try:
             sx, sy = width / c["width"], height / c["height"]
             K = {"fx": c["fx"] * sx, "fy": c["fy"] * sy, "cx": c["cx"] * sx, "cy": c["cy"] * sy, "calibrated": True}
-        except (OSError, KeyError, ValueError) as exc:
-            logger.warning(f"Ignoring bad {path}: {exc}")
+        except (KeyError, TypeError, ZeroDivisionError) as exc:
+            logger.warning(f"Ignoring bad calibration for {camera_key}: {exc}")
     if K is None:
-        f = (width / 2) / np.tan(np.radians(DEFAULT_HFOV_DEG) / 2)
+        hfov = load_profile(camera_key).get("hfov_deg", DEFAULT_HFOV_DEG) if camera_key else DEFAULT_HFOV_DEG
+        f = (width / 2) / np.tan(np.radians(hfov) / 2)
         K = {"fx": f, "fy": f, "cx": width / 2, "cy": height / 2, "calibrated": False}
     if mirrored:
         K["cx"] = width - K["cx"]
@@ -64,8 +80,27 @@ class TrackingService:
         fourcc: str = "MJPG",
         host: str = "127.0.0.1",
         port: int = 8766,
-        stream_to_blender: bool = True
+        stream_to_blender: bool = True,
+        camera_spec: Optional[CameraSpec] = None,
+        profile: str = "balanced",
     ):
+        # The single place frames come from: any camera kind (webcam, phone USB/Phone Link/Wi-Fi, file)
+        self.camera_spec = camera_spec or CameraSpec(
+            key=f"local_{device_id}", label=f"Camera {device_id}", index=device_id,
+            device=f"/dev/video{device_id}", width=width, height=height, fps=fps)
+        self.governor = Governor(profile)
+        self.camera_alert = ""          # disconnection / low-fps / quality messages for the UI
+        self.fallback_candidates = []   # other usable cameras to offer when the active one fails
+        self.auto_fallback = False      # switch automatically (at most once per cooldown) when the camera dies
+        self.fallback_cooldown_s = 60.0
+        self._last_auto_switch = 0.0
+        self._lowfps_since = None
+        self._switch_lock = threading.Lock()
+        self._keep_shape_once = False
+        self._knobs_dirty = False
+        self._camera_switched = False
+        self._frame_i = 0
+        self._last_people = []
         self.device_id = device_id
         self.width = width
         self.height = height
@@ -134,20 +169,15 @@ class TrackingService:
         self.status_message = "Starting camera..."
         self.camera_busy = False
 
-        self.camera = ThreadedCamera(
-            device_id=self.device_id,
-            width=self.width,
-            height=self.height,
-            fps=self.fps,
-            fourcc=self.fourcc,
-            stale_threshold_s=0.5
-        )
-
+        self.camera = ThreadedCamera(spec=self.camera_spec, stale_threshold_s=0.5)
         if not self.camera.start():
-            self.status_message = f"Error: Cannot open /dev/video{self.device_id} (Busy or Disconnected)"
+            self.status_message = f"Error: cannot open '{self.camera_spec.label}' (busy or disconnected)"
             self.camera_busy = True
             logger.error(self.status_message)
             return False
+        first = self._wait_first_frame(self.camera)
+        if first is not None:
+            self.height, self.width = first.shape[:2]   # actual size after the camera's orientation
 
         self.status_message = "Loading tracking models..."
         self.tracker = UnifiedTracker(
@@ -161,8 +191,9 @@ class TrackingService:
         )
 
         # Initialize SMPL-X parametric motion engine
-        self.intrinsics = load_intrinsics(self.width, self.height, mirrored=True)
+        self.intrinsics = self._intrinsics_for(self.camera_spec)
         self.smplx_engine = SMPLXFittingEngine(model_dir=self.smplx_model_dir, intrinsics=self.intrinsics)
+        self._apply_knobs()
 
         # Multi-person detection + single-person lock (falls back to MediaPipe-only tracking)
         self.selector = PersonSelector(auto_select_single=self.auto_select_single)
@@ -205,25 +236,42 @@ class TrackingService:
             self.tracker.enable_hands = self.enable_hands
             self.tracker.enable_face = self.enable_face
 
-            frame, frame_time, is_stale = self.camera.get_latest_frame()
-            if frame is None:
+            if self._camera_switched:
+                self._camera_switched = False
+                self._after_switch()
+            cam = self.camera
+            self._check_camera_health(cam)
+            frame, frame_time, is_stale = cam.get_latest_frame()
+            if frame is None or frame_time == getattr(self, "_last_frame_time", None):  # never re-process a frame
                 time.sleep(0.005)
                 continue
+            self._last_frame_time = frame_time
 
             now = time.time()
             frame_age = now - frame_time
-            mirrored = cv2.flip(frame, 1)
+            mirrored = cv2.flip(frame, 1) if cam.spec.mirror else frame
+            knobs = self.governor.knobs()
+            self._frame_i += 1
+            if self.governor.observe(self.monitor.get_summary().get("inference_fps", 0.0)) or self._knobs_dirty:
+                self._knobs_dirty = False
+                self._apply_knobs()
+                knobs = self.governor.knobs()
 
             # 1. Who drives the twin? Detect + track everyone, run pose on the selected person only.
+            #    Detection/segmentation can run every N frames (profile); in between the last
+            #    silhouettes are reused - body pose still runs on every frame.
             sel, pose_input = None, mirrored
             if self.person_detector is not None:
-                people = self.person_detector.detect(mirrored, now)
+                if self._frame_i % max(1, knobs["detect_every"]) == 0 or not self._last_people:
+                    self._last_people = self.person_detector.detect(mirrored, now)
+                people = self._last_people
                 sel = self.selector.update(people, now, mirrored)
                 if sel.state == LOCKED:
                     if sel.target_id != self._last_target:  # different person: no smoothing/pose carry-over
                         self.tracker.reset_person()
-                        if self.smplx_engine:
-                            self.smplx_engine.reset(keep_shape=False)  # new person, new body shape
+                        if self.smplx_engine:   # new person -> new body shape (not after a camera switch)
+                            self.smplx_engine.reset(keep_shape=self._keep_shape_once)
+                        self._keep_shape_once = False
                         self._last_target = sel.target_id
                     target = next(p for p in sel.people if p.track_id == sel.target_id)
                     pose_input = mask_person(mirrored, target, sel.people)
@@ -234,7 +282,10 @@ class TrackingService:
 
             # 2. MediaPipe Inference (selected person only)
             if pose_input is not None:
-                tracking_res = self.tracker.process(pose_input, timestamp=frame_time)
+                tracking_res = self.tracker.process(
+                    pose_input, timestamp=frame_time,
+                    run_hands=self._frame_i % max(1, knobs["hands_every"]) == 0,
+                    run_face=self._frame_i % max(1, knobs["face_every"]) == 0)
                 if sel is not None:  # selected person's outline -> body-width calibration
                     tracking_res["silhouette"] = target.polygon
             else:
@@ -302,7 +353,8 @@ class TrackingService:
                 continue
             last_ts = ts
             try:
-                self.frame_writer.write(cv2.flip(frame, 1), ts)
+                cam = self.camera
+                self.frame_writer.write(cv2.flip(frame, 1) if cam.spec.mirror else frame, ts)
             except ValueError as exc:  # unsupported resolution: stop trying, keep tracking
                 logger.warning(f"Camera feed to Blender disabled: {exc}")
                 self.frame_writer = None
@@ -345,6 +397,9 @@ class TrackingService:
                         self._smplx_params["transl"] = [round(float(v), 4) for v in out["transl"]]
                     self._smplx_params["camera"] = self.intrinsics
                     self._smplx_params["penetrations"] = out.get("penetrations", {})
+                    k = self.governor.knobs()   # cloth quality for the Blender garment solver
+                    self._smplx_params["quality"] = {n: k[n] for n in ("cloth_substeps", "cloth_iterations", "cloth_hz")}
+                    self._smplx_params["capture_ts"] = res.get("timestamp")   # end-to-end latency in Blender
 
     def _send_to_blender(self, payload: bytes):
         if self.sock is None:
@@ -413,6 +468,11 @@ class TrackingService:
             "people": [(p.track_id, p.bbox, p.conf) for p in (sel.people if sel else [])],
             "detect_ms": round(self.person_detector.last_ms, 1) if self.person_detector else 0.0,
         }
+        summary["camera"] = {**cam_stats, "alert": self.camera_alert, "resolution": f"{self.width}x{self.height}",
+                             "calibrated": bool(self.intrinsics and self.intrinsics.get("calibrated")),
+                             "is_phone": self.camera_spec.is_phone}
+        summary["profile"] = {"mode": self.governor.mode, "rung": self.governor.rung,
+                              "knobs": self.governor.knobs(), "last_change": self.governor.last_change}
         return frame, tracking, anatomy, verts, summary, self.status_message
 
     # ---- person selection (dashboard / touchscreen) ----
@@ -428,6 +488,105 @@ class TrackingService:
     def reset_selection(self):
         if self.selector is not None:
             self.selector.reset()
+
+    # ---- cameras ----
+    @staticmethod
+    def _wait_first_frame(cam: ThreadedCamera, timeout: float = 6.0):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            f, ts, _ = cam.get_latest_frame()
+            if f is not None:
+                return f
+            time.sleep(0.03)
+        return None
+
+    def _intrinsics_for(self, spec: CameraSpec) -> Dict[str, float]:
+        return load_intrinsics(self.width, self.height, mirrored=spec.mirror, camera_key=spec.key,
+                               allow_legacy=spec.kind == "local" and not spec.is_phone)
+
+    def switch_camera(self, spec: CameraSpec) -> Tuple[bool, str]:
+        """Hot-swap the video source. The new camera is opened and must deliver frames BEFORE the old
+        one is released (a failed switch leaves the current camera running). Kept: garment (Blender),
+        selected person, body shape, profile. Reset: pose filters/solver warm start, camera-space
+        position, ByteTrack state (image coordinates change), intrinsics -> the new camera's own."""
+        with self._switch_lock:
+            if not self._running:
+                self.camera_spec = spec
+                return True, "will be used on start"
+            new = ThreadedCamera(spec=spec, stale_threshold_s=0.5)
+            if not new.start():
+                return False, f"cannot open '{spec.label}'"
+            first = self._wait_first_frame(new)
+            if first is None:
+                new.stop()
+                return False, f"'{spec.label}' opened but sent no frames"
+            old, self.camera, self.camera_spec = self.camera, new, spec
+            self.height, self.width = first.shape[:2]
+            self.intrinsics = self._intrinsics_for(spec)
+            self._camera_switched = True   # the worker resets tracking state (it owns those objects)
+            self._lowfps_since = None
+            self.camera_alert = f"Switched to {spec.label}"
+            old.stop()
+            logger.info(f"Camera switched to {spec.label} ({self.width}x{self.height})")
+            return True, f"switched to {spec.label}"
+
+    def _after_switch(self):
+        """New camera: new image space. Keep body shape; restart pose filters, solver warm start,
+        camera-space position, ByteTrack IDs and the person lock."""
+        if self.smplx_engine is not None:
+            self.smplx_engine.intrinsics = self.intrinsics
+            self.smplx_engine.reset(keep_shape=True)
+        if self.tracker is not None:
+            self.tracker.reset_person()
+        if self.person_detector is not None:
+            for t in getattr(getattr(self.person_detector.model, "predictor", None), "trackers", []) or []:
+                t.reset()
+        if self.selector is not None:
+            self.selector.reset()
+        self._last_people, self._last_target, self._keep_shape_once = [], None, True
+
+    def _check_camera_health(self, cam: ThreadedCamera):
+        """Disconnection / low frame rate -> message + fallback offer. Auto-fallback (if enabled)
+        happens at most once per cooldown, so an unstable camera cannot cause switch ping-pong."""
+        st = cam.get_stats()
+        age, fps = st["frame_age_s"], st["capture_fps"]
+        now = time.time()
+        if age > 2.0 or age < 0:
+            others = [c.label for c in self.fallback_candidates if c.key != cam.spec.key]
+            self.camera_alert = (f"'{cam.spec.label}' disconnected - reconnecting..."
+                                 + (f" Switch to: {', '.join(others)}" if others else ""))
+            if self.auto_fallback and others and now - self._last_auto_switch > self.fallback_cooldown_s:
+                self._last_auto_switch = now
+                target = next(c for c in self.fallback_candidates if c.key != cam.spec.key)
+                threading.Thread(target=self.switch_camera, args=(target,), daemon=True).start()
+            return
+        if self.camera_alert.startswith(f"'{cam.spec.label}' disconnected"):
+            self.camera_alert = f"'{cam.spec.label}' reconnected"
+        if 0 < fps < 12:
+            self._lowfps_since = self._lowfps_since or now
+            if now - self._lowfps_since > 5:
+                self.camera_alert = (f"'{cam.spec.label}' delivers only {fps:.0f} fps; tracking will lag."
+                                     + (" Try another camera." if len(self.fallback_candidates) > 1 else ""))
+        else:
+            self._lowfps_since = None
+
+    def set_profile(self, mode: str):
+        """low | balanced | high | auto (adaptive)."""
+        self.governor.set_mode(mode)
+        if self._running:
+            self._knobs_dirty = True   # applied by the worker: never swap the pose model under a running inference
+        else:
+            self._apply_knobs()
+
+    def _apply_knobs(self):
+        k = self.governor.knobs()
+        if self.tracker is not None:
+            want = os.path.join(os.path.dirname(self.pose_model_path), f"pose_landmarker_{k['pose_model']}.task")
+            self.tracker.set_pose_model(want)
+        if self.smplx_engine is not None:
+            self.smplx_engine.iters = k["fit_iters"]
+        if self.person_detector is not None:
+            self.person_detector.imgsz = k["detect_imgsz"]
 
     def recalibrate_body(self):
         """Measure the selected person's body again (e.g. after they removed a coat)."""

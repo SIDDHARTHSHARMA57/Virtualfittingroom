@@ -100,17 +100,12 @@ class UnifiedTracker:
 
         # Pose Landmarker
         self.pose_detector = None
+        self._min_pose_conf = min_pose_conf
+        self.pose_model_path = pose_model_path
         if enable_pose:
-            pose_opts = vision.PoseLandmarkerOptions(
-                base_options=python.BaseOptions(model_asset_path=pose_model_path),
-                running_mode=vision.RunningMode.VIDEO,
-                num_poses=2,  # >1 so we can lock onto the customer, not whoever MediaPipe ranks first
-                min_pose_detection_confidence=min_pose_conf,
-                min_pose_presence_confidence=min_pose_conf,
-                min_tracking_confidence=min_pose_conf,
-                output_segmentation_masks=False,
-            )
-            self.pose_detector = vision.PoseLandmarker.create_from_options(pose_opts)
+            self.pose_detector = self._make_pose(pose_model_path)
+        self._cache_hands = ({}, {})
+        self._cache_face = ([], None, {})
 
         # Hand Landmarker
         self.hand_detector = None
@@ -145,7 +140,33 @@ class UnifiedTracker:
         self.last_hand_latency_ms: float = 0.0
         self.last_face_latency_ms: float = 0.0
 
-    def process(self, frame: np.ndarray, timestamp: Optional[float] = None) -> Dict[str, Any]:
+    def _make_pose(self, path: str):
+        opts = vision.PoseLandmarkerOptions(
+            base_options=python.BaseOptions(model_asset_path=path),
+            running_mode=vision.RunningMode.VIDEO,
+            num_poses=2,  # >1 so we can lock onto the customer, not whoever MediaPipe ranks first
+            min_pose_detection_confidence=self._min_pose_conf,
+            min_pose_presence_confidence=self._min_pose_conf,
+            min_tracking_confidence=self._min_pose_conf,
+            output_segmentation_masks=False,
+        )
+        return vision.PoseLandmarker.create_from_options(opts)
+
+    def set_pose_model(self, path: str):
+        """Swap pose model (lite/full/heavy) at runtime, e.g. when the performance profile changes."""
+        if path == self.pose_model_path or not os.path.isfile(path):
+            return False
+        new = self._make_pose(path)
+        old, self.pose_detector, self.pose_model_path = self.pose_detector, new, path
+        if old is not None:
+            old.close()
+        self.reset_person()
+        return True
+
+    def process(self, frame: np.ndarray, timestamp: Optional[float] = None,
+                run_hands: bool = True, run_face: bool = True) -> Dict[str, Any]:
+        """run_hands / run_face = False reuses the previous hand / face result (performance profiles
+        run them every N frames); body pose always runs."""
         """
         Runs tracking pipelines on the given BGR image frame.
         Returns extracted landmark dictionaries and latency timings.
@@ -200,8 +221,11 @@ class UnifiedTracker:
             elif self.world_filter is not None:
                 self.world_filter.reset()  # person lost: don't smear old pose into the next detection
 
-        # 2. Hand Inference
-        if self.enable_hands and self.hand_detector is not None:
+        # 2. Hand Inference (or reuse the last result on skipped frames)
+        if self.enable_hands and self.hand_detector is not None and not run_hands:
+            hand_data, hand_world = self._cache_hands
+            self.last_hand_latency_ms = 0.0
+        elif self.enable_hands and self.hand_detector is not None:
             t0 = time.perf_counter()
             hand_res = self.hand_detector.detect_for_video(mp_image, ts_ms)
             self.last_hand_latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -232,8 +256,13 @@ class UnifiedTracker:
                 if cat not in hand_world:
                     del self.hand_filters[cat]
 
-        # 3. Face Inference
-        if self.enable_face and self.face_detector is not None:
+            self._cache_hands = (hand_data, hand_world)
+
+        # 3. Face Inference (or reuse the last result on skipped frames)
+        if self.enable_face and self.face_detector is not None and not run_face:
+            face_points, face_matrix, blendshapes = self._cache_face
+            self.last_face_latency_ms = 0.0
+        elif self.enable_face and self.face_detector is not None:
             t0 = time.perf_counter()
             face_res = self.face_detector.detect_for_video(mp_image, ts_ms)
             self.last_face_latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -251,6 +280,7 @@ class UnifiedTracker:
             if fi is not None and face_res.face_blendshapes:
                 for item in face_res.face_blendshapes[fi]:
                     blendshapes[item.category_name] = float(item.score)
+            self._cache_face = (face_points, face_matrix, blendshapes)
 
         return {
             "timestamp": ts,

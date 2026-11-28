@@ -10,12 +10,15 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
+from src.camera.sources import CameraSpec, open_reader, orient, assess_quality
+
 logger = logging.getLogger(__name__)
 
 class ThreadedCamera:
     """
-    Owns the physical camera on a background thread.
-    Maintains the latest frame, tracks capture FPS, drops stale frames, and handles auto-reconnect.
+    Owns one camera source (local webcam, phone over USB/Phone Link/Wi-Fi, or a file) on a
+    background thread. Maintains the latest frame, tracks capture FPS, drops stale frames,
+    handles auto-reconnect, and keeps a running tracking-suitability assessment.
     """
     def __init__(
         self,
@@ -26,8 +29,13 @@ class ThreadedCamera:
         fourcc: str = "MJPG",
         max_reconnect_attempts: int = 5,
         reconnect_delay_s: float = 1.0,
-        stale_threshold_s: float = 0.5
+        stale_threshold_s: float = 0.5,
+        spec: Optional[CameraSpec] = None,
     ):
+        self.spec = spec or CameraSpec(key=f"local_{device_id}", label=f"Camera {device_id}", index=device_id,
+                                       device=f"/dev/video{device_id}", width=width, height=height, fps=fps)
+        self.quality: dict = {}
+        self._last_quality = 0.0
         self.device_id = device_id
         self.width = width
         self.height = height
@@ -60,26 +68,12 @@ class ThreadedCamera:
                 pass
             self.cap = None
 
-        logger.info(f"Opening camera /dev/video{self.device_id} (V4L2, {self.fourcc}, {self.width}x{self.height}@{self.fps})...")
-        cap = cv2.VideoCapture(self.device_id, cv2.CAP_V4L2)
-        if not cap.isOpened():
-            logger.warning(f"V4L2 backend open failed on device {self.device_id}, falling back to default backend...")
-            cap.release()
-            cap = cv2.VideoCapture(self.device_id)
-
-        if cap.isOpened():
-            if len(self.fourcc) == 4:
-                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.fourcc))
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-            cap.set(cv2.CAP_PROP_FPS, self.fps)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            time.sleep(0.15)
-            self.cap = cap
-            return True
-        else:
-            self.cap = None
-            return False
+        s = self.spec
+        logger.info(f"Opening camera '{s.label}' ({s.kind}, {s.connection}, {s.width}x{s.height}@{s.fps})...")
+        self.cap = open_reader(s)   # same interface for every source kind
+        if self.cap is None:
+            logger.warning(f"Camera '{s.label}' could not be opened")
+        return self.cap is not None
 
     def start(self) -> bool:
         """Starts the capture thread. Returns True if device opened successfully."""
@@ -97,7 +91,7 @@ class ThreadedCamera:
 
     def _capture_loop(self):
         while self._running:
-            if self.cap is None or not self.cap.isOpened():
+            if self.cap is None:
                 if not self._reconnect():
                     time.sleep(self.reconnect_delay_s)
                     continue
@@ -107,13 +101,17 @@ class ThreadedCamera:
 
             if not ok or frame is None:
                 self._read_failures += 1
-                logger.warning(f"Camera frame read failed (failures: {self._read_failures})")
+                logger.debug(f"Camera frame read failed (failures: {self._read_failures})")
                 time.sleep(0.01)
                 if self._read_failures % 30 == 0:
                     logger.warning("Consecutive read failures; initiating reconnect...")
                     self._reconnect()
                 continue
 
+            frame = orient(frame, self.spec)   # per-camera rotation (phones held in portrait)
+            if now - self._last_quality > 2.0:
+                self.quality = assess_quality(frame, self._capture_fps)
+                self._last_quality = now
             # Update latest frame
             with self._lock:
                 self._latest_frame = frame
@@ -159,12 +157,16 @@ class ThreadedCamera:
             total_frames = self._frame_count
         return {
             "device_id": self.device_id,
+            "camera": self.spec.label,
+            "camera_key": self.spec.key,
+            "connection": self.spec.connection,
             "capture_fps": round(self._capture_fps, 1),
             "total_frames": total_frames,
             "frame_age_s": round(age, 3),
             "read_failures": self._read_failures,
             "reconnect_count": self._reconnect_count,
-            "is_alive": self._running and (self.cap is not None and self.cap.isOpened()),
+            "is_alive": self._running and self.cap is not None and 0 <= age < 2.0,
+            "quality": dict(self.quality),
         }
 
     def stop(self):

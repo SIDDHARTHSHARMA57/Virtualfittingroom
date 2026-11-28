@@ -30,6 +30,7 @@ if PROJECT_ROOT not in sys.path:
 
 from src.camera.service import TrackingService
 from typing import Optional
+from src.camera.camera_panel import CameraPanel
 from src.camera.drawing import (render_tracking_overlays, render_3d_orthographic_view, render_person_selection,
                                 render_body_calibration)
 
@@ -177,24 +178,16 @@ class CameraDashboardApp:
         sidebar.pack_propagate(False)
 
         # 1. Device & Mode Setup Card
-        c_setup = tk.LabelFrame(sidebar, text=" Camera & Network Setup ", font=("Helvetica", 10, "bold"),
-                                fg="#abb2bf", bg="#25252c", padx=10, pady=6)
+        c_setup = tk.LabelFrame(sidebar, text=" Camera ", font=("Helvetica", 10, "bold"),
+                                fg="#abb2bf", bg="#25252c", padx=8, pady=4)
         c_setup.pack(fill=tk.X, padx=8, pady=4)
-
-        tk.Label(c_setup, text="Device:", fg="#abb2bf", bg="#25252c").grid(row=0, column=0, sticky="w", pady=2)
-        cb_dev = ttk.Combobox(c_setup, textvariable=self.var_device, values=["0 (/dev/video0)"], state="readonly", width=18)
-        cb_dev.grid(row=0, column=1, sticky="e", pady=2)
-
-        tk.Label(c_setup, text="Resolution:", fg="#abb2bf", bg="#25252c").grid(row=1, column=0, sticky="w", pady=2)
-        cb_res = ttk.Combobox(c_setup, textvariable=self.var_resolution,
-                              values=["640x480 (30 FPS MJPG)", "1280x720 (30 FPS MJPG)", "640x360 (30 FPS MJPG)"],
-                              state="readonly", width=18)
-        cb_res.grid(row=1, column=1, sticky="e", pady=2)
+        # available cameras by type (built-in, USB, DroidCam, Phone Link, Wi-Fi phone, USB phone...)
+        self.camera_panel = CameraPanel(c_setup, self)
 
         chk_stream = tk.Checkbutton(c_setup, text="Stream to Blender (127.0.0.1:8766)",
                                     variable=self.var_stream_blender, fg="#98c379", bg="#25252c",
                                     selectcolor="#1e1e24", activebackground="#25252c")
-        chk_stream.grid(row=2, column=0, columnspan=2, sticky="w", pady=3)
+        chk_stream.grid(row=4, column=0, columnspan=2, sticky="w", pady=2)
 
         # 2. Controls Action Buttons
         btn_frame = tk.Frame(sidebar, bg="#25252c")
@@ -281,16 +274,10 @@ class CameraDashboardApp:
             self.service.enable_smplx = self.var_smplx_enable.get()
 
     def action_start(self):
-        dev_str = self.var_device.get()
-        dev_id = 0 if "0" in dev_str else 0
-
-        res_str = self.var_resolution.get()
-        w, h = 640, 480
-        if "1280x720" in res_str:
-            w, h = 1280, 720
-        elif "640x360" in res_str:
-            w, h = 640, 360
-
+        spec = self.camera_panel.selected()
+        if spec is None:
+            messagebox.showerror("No camera", "No camera selected. Connect a camera or phone and press Refresh.")
+            return
         stream_blender = self.var_stream_blender.get()
 
         self.service = TrackingService(
@@ -298,13 +285,13 @@ class CameraDashboardApp:
             hand_model_path=self.hand_model,
             face_model_path=self.face_model,
             smplx_model_dir=self.smplx_dir,
-            device_id=dev_id,
-            width=w,
-            height=h,
-            fps=30,
-            fourcc="MJPG",
-            stream_to_blender=stream_blender
+            width=spec.width,
+            height=spec.height,
+            stream_to_blender=stream_blender,
+            camera_spec=spec,
+            profile=self.camera_panel.profile(),
         )
+        self.service.fallback_candidates = list(self.camera_panel.cameras)
         self.service.enable_smplx = self.var_smplx_enable.get()
 
         ok = self.service.start_service()
@@ -315,12 +302,9 @@ class CameraDashboardApp:
             self.status_badge.config(fg="#98c379")
         else:
             if self.service.camera_busy:
-                messagebox.showerror(
-                    "Camera In Use / Device Busy",
-                    f"Could not open /dev/video{dev_id}.\n\n"
-                    "Another process is currently holding the camera.\n\n"
-                    "Check running processes with: fuser -v /dev/video0"
-                )
+                messagebox.showerror("Camera unavailable", self.service.status_message +
+                                     "\n\nIt may be in use by another app (Teams, Zoom, the Camera app) or "
+                                     "disconnected. Pick another camera or press Refresh.")
             self.stat_status.set("Device Unavailable")
             self.status_badge.config(fg="#e06c75")
 
@@ -410,6 +394,7 @@ class CameraDashboardApp:
 
                 # Telemetry
                 self.stat_cam_fps.set(f"{stats.get('capture_fps', 0.0):.1f}")
+                self.camera_panel.update(stats)
                 self.stat_inf_fps.set(f"{stats.get('inference_fps', 0.0):.1f}")
                 lat_tot = stats.get('latency_ms', {}).get('total', 0.0)
                 smplx_lat = stats.get('smplx_latency_ms', 0.0)

@@ -77,6 +77,8 @@ class Wardrobe:
         self.sim_ms = 0.0
         self.gather_ms = 0.0
         self._pinch = {"left": False, "right": False}
+        self.quality = {"cloth_substeps": 3, "cloth_iterations": 6, "cloth_hz": 15}   # from the performance profile
+        self._last_submit = 0.0
         threading.Thread(target=self._worker, name="VFR-ClothSim", daemon=True).start()
 
     # ---------------- library ----------------
@@ -300,12 +302,29 @@ class Wardrobe:
             self._owner_cache = np.array([JOINT_NAMES.index(names[i]) for i in W.argmax(1)])
         return self._owner_cache
 
+    def set_quality(self, q: dict):
+        """Performance profile -> cloth detail and update rate. Low quality keeps gravity, attachment
+        and collision (the garment never becomes rigid); it only lowers solver effort."""
+        self.quality.update({k: q[k] for k in ("cloth_substeps", "cloth_iterations", "cloth_hz") if k in q})
+        if self.active:
+            self.active["sim"].f.update(substeps=int(self.quality["cloth_substeps"]),
+                                        iterations=int(self.quality["cloth_iterations"]))
+
     def tick(self):
         """Main thread: gather inputs for the solver, apply its latest result. Never blocks on it."""
         self.poll_processing()
         a = self.active
         if a is None:
             return False
+        now0 = time.perf_counter()
+        if now0 - self._last_submit < 1.0 / max(1.0, self.quality["cloth_hz"]):
+            with self._lock:   # between solver updates only apply finished results
+                res, self._result = self._result, None
+            if res is not None and self.active is a:
+                self._apply_positions(res)
+                return True
+            return False
+        self._last_submit = now0
         rig, body = bpy.data.objects.get(RIG), bpy.data.objects.get(TWIN)
         if rig is None or body is None:
             return False

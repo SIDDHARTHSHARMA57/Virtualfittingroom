@@ -603,6 +603,10 @@ def start():
                         _log(f"[VFR] reshape failed: {exc}")
             if rig is not None and apply_pose(rig, latest, s["correctives"]):
                 s["applied"] += 1
+                if latest.get("capture_ts"):   # camera capture -> pose on the twin (same machine clock)
+                    s["e2e_ms"] = 0.9 * s.get("e2e_ms", 0.0) + 0.1 * (time.time() - latest["capture_ts"]) * 1000
+                if s.get("wardrobe") is not None and isinstance(latest.get("quality"), dict):
+                    s["wardrobe"].set_quality(latest["quality"])
                 s["penetrations"] = latest.get("penetrations", {})
                 K = latest.get("camera")
                 if isinstance(K, dict) and cam.get("vfr_K") != json.dumps(K, sort_keys=True):
